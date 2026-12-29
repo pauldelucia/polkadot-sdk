@@ -28,14 +28,24 @@ use cumulus_primitives_core::{
 use cumulus_primitives_parachain_inherent::{
 	v0, INHERENT_IDENTIFIER, PARACHAIN_INHERENT_IDENTIFIER_V0,
 };
-use frame_support::{assert_ok, parameter_types, weights::Weight};
-use frame_system::RawOrigin;
+use frame_support::{
+	assert_ok,
+	dispatch::{DispatchClass, GetDispatchInfo},
+	parameter_types,
+	traits::OnFinalize,
+	weights::Weight,
+};
+use frame_system::{limits::BlockLength, CheckWeight, RawOrigin};
 use hex_literal::hex;
 use rand::Rng;
 use relay_chain::HrmpChannelId;
 use sp_core::H256;
 use sp_inherents::InherentDataProvider;
-use sp_runtime::DigestItem;
+use sp_runtime::{
+	traits::{Header as _, TransactionExtension},
+	transaction_validity::InvalidTransaction,
+	DigestItem,
+};
 use sp_trie::StorageProof;
 
 #[test]
@@ -78,7 +88,7 @@ fn test_inherent_compatibility() {
 		.expect("Put validation function params failed");
 
 	let mut valid_inherent_data_full_compatibility = sp_inherents::InherentData::new();
-	let data = ParachainInherentData {
+	let mut data = ParachainInherentData {
 		validation_data: Default::default(),
 		relay_chain_state: StorageProof::empty(),
 		downward_messages: Default::default(),
@@ -88,6 +98,37 @@ fn test_inherent_compatibility() {
 	};
 	let _ = futures::executor::block_on(
 		data.provide_inherent_data(&mut valid_inherent_data_full_compatibility),
+	);
+	assert_eq!(
+		valid_inherent_data_full_compatibility.identifiers().collect::<Vec<_>>(),
+		[&PARACHAIN_INHERENT_IDENTIFIER_V0, &INHERENT_IDENTIFIER]
+	);
+
+	// Large data is provided only once, in the legacy format if there are no descendants.
+	let mut large_inherent_data = sp_inherents::InherentData::new();
+	data.downward_messages =
+		vec![InboundDownwardMessage { sent_at: 1, msg: vec![0; 15 * 1024 * 1024] }];
+	futures::executor::block_on(data.provide_inherent_data(&mut large_inherent_data)).unwrap();
+	assert_eq!(
+		large_inherent_data.identifiers().collect::<Vec<_>>(),
+		[&PARACHAIN_INHERENT_IDENTIFIER_V0]
+	);
+
+	let mut large_inherent_data_with_descendants = sp_inherents::InherentData::new();
+	data.relay_parent_descendants = vec![relay_chain::Header::new(
+		1,
+		Default::default(),
+		Default::default(),
+		Default::default(),
+		Default::default(),
+	)];
+	futures::executor::block_on(
+		data.provide_inherent_data(&mut large_inherent_data_with_descendants),
+	)
+	.unwrap();
+	assert_eq!(
+		large_inherent_data_with_descendants.identifiers().collect::<Vec<_>>(),
+		[&INHERENT_IDENTIFIER]
 	);
 
 	wasm_ext().execute_with(|| {
@@ -104,7 +145,59 @@ fn test_inherent_compatibility() {
 			ParachainSystem::create_inherent(&valid_inherent_data_full_compatibility).is_some(),
 			"Inherent on multiple keys was not accepted."
 		);
+		assert!(
+			ParachainSystem::create_inherent(&large_inherent_data).is_some(),
+			"Large inherent was not accepted"
+		);
+		assert!(
+			ParachainSystem::create_inherent(&large_inherent_data_with_descendants).is_some(),
+			"Large inherent with descendants was not accepted"
+		);
 	})
+}
+
+#[test]
+#[should_panic(expected = "Missing required set_validation_data inherent")]
+fn inherent_fits_block_length() {
+	let block_length: BlockLength = <Test as frame_system::Config>::BlockLength::get();
+	let max_len = *block_length.max.get(DispatchClass::Mandatory) as usize;
+	assert!(max_len < relay_chain::MAX_POV_SIZE as usize);
+
+	// Same checks as when a block author applies the inherent.
+	let check = |messages_len: usize| {
+		let data = ParachainInherentData {
+			validation_data: Default::default(),
+			relay_chain_state: StorageProof::empty(),
+			downward_messages: vec![mk_dmp(1, messages_len / 2), mk_dmp(1, messages_len / 2)],
+			horizontal_messages: Default::default(),
+			relay_parent_descendants: Default::default(),
+			collator_peer_id: None,
+		};
+		let (data, downward_messages, horizontal_messages) =
+			deconstruct_parachain_inherent_data(data);
+		let call = RuntimeCall::ParachainSystem(Call::set_validation_data {
+			data,
+			// Old runtimes don't hash any message.
+			inbound_messages_data: InboundMessagesData::new(
+				downward_messages.into_abridged(&mut usize::MAX.clone()),
+				horizontal_messages.into_abridged(&mut usize::MAX.clone()),
+			),
+		});
+		CheckWeight::<Test>::bare_validate_and_prepare(
+			&call,
+			&call.get_dispatch_info(),
+			call.encoded_size(),
+		)
+	};
+
+	new_test_ext().execute_with(|| {
+		assert_ok!(check(max_len / 2));
+	});
+	new_test_ext().execute_with(|| {
+		assert_eq!(check(max_len), Err(InvalidTransaction::ExhaustsResources.into()));
+
+		ParachainSystem::on_finalize(1);
+	});
 }
 
 #[test]
